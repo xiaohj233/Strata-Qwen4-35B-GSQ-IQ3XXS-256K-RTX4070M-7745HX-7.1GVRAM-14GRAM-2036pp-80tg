@@ -1,0 +1,22 @@
+# Large binaries, model weights, and local runtime artifacts (DO NOT COMMIT)
+bin/
+models/
+logs/
+runtime/
+session-*/
+mock-*/
+*.exe
+*.dll
+*.pdb
+*.map
+*.lib
+*.obj
+*.gguf
+*.pack
+*.bin
+*.sqlite
+*.jsonl
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db

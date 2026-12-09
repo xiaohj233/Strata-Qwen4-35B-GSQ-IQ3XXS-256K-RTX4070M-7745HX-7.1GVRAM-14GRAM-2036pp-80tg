@@ -1,0 +1,409 @@
+--- a/engine/src/prefill/prefill.cpp
++++ b/engine/src/prefill/prefill.cpp
+@@ -1,3 +1,6 @@
++#include "w16-serve.hpp"
++#include "w16-runtime.hpp"
++#include "strata/kernels/native_mmvq.hpp"
+ // src/prefill/prefill.cpp - see include/strata/prefill/prefill.hpp.
+ #include "strata/kernels/fused_gr.hpp"
+ #include "strata/prefill/prefill.hpp"
+@@ -78,6 +81,11 @@
+ #include "strata/kernels/qsa_decode_attn.hpp"
+ #include "strata/kernels/qsa_pattn.hpp"
+ #include "strata/kernels/qsa_prompt_attn.hpp"
++#if defined(STRATA_AG_W45_MODE3) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
++namespace strata::kernels {
++bool ag_w45_mode3_prompt_lm(const float*,const QsaAttnPools&,const int32_t*,const int32_t*,int64_t,const QsaShapes&,float*,int64_t,void*);
++}
++#endif
+ #include "strata/kernels/qsa_select.hpp"
+ #include "strata/kernels/qsa_two_pass.hpp"
+ #include "strata/kernels/qsa_two_pass_status.hpp"
+@@ -1827,6 +1835,10 @@
+         // stream uploads the next one and downloads the last one while the compute stream works on this one
+         float* R2 = nullptr;
+         cudaEvent_t ev_in[2] = {}, ev_done[2] = {}, ev_out[2] = {};
++        uint64_t v2_epoch=0, v2_ready=0;
++        bool v2_side_known=false, v2_side_active=false, v2_types_ready=false;
++        ag_v2::Mode v2_mode=ag_v2::Mode::legacy;
++        ag_v2::PairLease v2_bank{};
+     } lm;
+ };
+ 
+@@ -1927,6 +1939,8 @@
+ 
+ void Prefill::release() {
+     if (!impl_) return;
++    if (ag_v2::startup.owner==this) ag_v2::startup={};
++    impl_->lm.v2_ready=0;
+     impl_->hand_worker.reset();   // idle here (run drains the chain before it returns); joins its thread
+     if (impl_->cs) cudaStreamSynchronize(impl_->cs);
+     if (impl_->copy) cudaStreamSynchronize(impl_->copy);
+@@ -2910,7 +2924,10 @@
+         uint16_t* gs2 = gemm_dequant_side() ? o.take<uint16_t>((size_t) GEMM_SCRATCH, ok) : nullptr;
+         if (!ok) { err = "prefill: GEMM scratch does not fit"; return false; }
+         if (!m.gemm.init_external(stream, gs, GEMM_SCRATCH, ws, GEMM_WS, err)) return false;
+-        { std::string side_err; if (!m.gemm.set_dequant_side(gs2, side_err)) std::fprintf(stderr, "prefill: STRATA_DEQUANT_SIDE=1 not taken (%s): the dense weights are dequantized in front of their GEMMs\n", side_err.c_str()); }
++        { std::string side_err;
++          const bool side_ok=m.gemm.set_dequant_side(gs2,side_err);
++          if(ag_v2::reserve_on()){m.lm.v2_side_known=side_ok;m.lm.v2_side_active=side_ok&&gs2;}
++          if(!side_ok) std::fprintf(stderr, "prefill: STRATA_DEQUANT_SIDE=1 not taken (%s): the dense weights are dequantized in front of their GEMMs\n",side_err.c_str()); }
+         // this stage's device decides, once, here (init runs on the stage's own device): its gr_* kernels write the
+         // image its GEMMs read, and set_act_f16 writes that device's symbol
+         const core::OnDevice on_stage(m.device);
+@@ -2942,6 +2959,82 @@
+                      (long long) (Prefill::bytes_needed(g, ss, chunk, src != nullptr) >> 20), (long long) (o.used >> 20));
+     { int wd = 0; if (cudaGetDevice(&wd) == cudaSuccess) warm_gemm_libraries(wd); else (void) cudaGetLastError(); }
+     pf_mark("init: warm_gemm_libraries (BLAS handles, workspaces)", tr_last);
++    if(ag_v2::reserve_on()) {
++      static std::atomic<uint64_t> epochs{1};
++      m.lm.v2_ready=0;
++      m.lm.v2_epoch=epochs.fetch_add(1,std::memory_order_relaxed);
++      ag_v2::startup={this,[](const void* owner,std::string& result)->ag_v2::Reservation {
++        using namespace ag_v2;
++        auto& p=*static_cast<const Prefill*>(owner);
++        auto& x=*p.impl_;auto& lm=x.lm;
++        if(!lm.v2_epoch||!x.g||!x.wt||x.T!=768||x.g->n_layers!=40||x.g->n_embd!=2048||
++           x.borrowed||x.gemm.stream()!=x.cs||!x.cs||!x.copy||x.pp||p.next_||p.stage_lb_!=0||p.stage_le_!=40||
++           !p.tap_dev_||p.tap_cap_!=2048) {result="not a stable solo prefill owner with preowned taps";return Reservation::decline;}
++        const core::OnDevice v2_device(x.device);
++        cudaStreamCaptureStatus stat{};
++        if(cudaStreamIsCapturing(x.cs,&stat)!=cudaSuccess||stat!=cudaStreamCaptureStatusNone) {
++          result="invalid/actively captured compute stream";return Reservation::fatal;
++        }
++        if (w16_on()) {
++          static constexpr struct TF{int l,r,q,n,k;uint64_t off,bytes;} fixtures[]={
++#include "real-weights.inc"
++          };
++          static constexpr const char* names[]={"attn_qkv.weight","attn_gate.weight","attn_q.weight","attn_output.weight","ssm_out.weight"};
++          static_assert(sizeof(fixtures)/sizeof(fixtures[0])==110);
++          if(!zero_or_unset("STRATA_PF_MXFP8")||!zero_or_unset("STRATA_PF_W16_CACHE_MIB")||
++             !lm.v2_side_known||!x.gemm.scratch()||x.gemm.scratch_elems()<(32ll<<20)){
++            result="alternate BLAS math/stock cached path or side state not proven";return Reservation::decline;
++          }
++          size_t eligible_roles=0;
++          for(const TF& f:fixtures){
++            const core::LayerView v(*x.wt,f.l);const core::WeightRef* w=v.get(names[f.r]);cudaPointerAttributes attr{};
++            if(!w||!w->native_data) {result="missing native role";return Reservation::decline;}
++            if (!bin_fits((Role)f.r,w->native_type,(int)w->ne1,(int)w->ne0,768)) continue;
++            ++eligible_roles;
++            if(w->ne0!=f.k||w->ne1!=f.n||
++               w->native_bytes!=strata::kernels::native_mmvq_weight_bytes(w->native_type,w->ne0,w->ne1)||cudaPointerGetAttributes(&attr,w->native_data)!=cudaSuccess||
++               attr.type!=cudaMemoryTypeDevice||attr.device!=x.device){
++              result="real native role mismatch/local storage unknown";return Reservation::decline;
++            }
++          }
++          if(!eligible_roles){result="no eligible native role";return Reservation::decline;}
++          std::fprintf(stderr,"AG_V2 catalog eligible=%zu passthrough=%zu\n",eligible_roles,110-eligible_roles);
++          lm.v2_types_ready=true;
++        }
++        const uint64_t group=x.group_cap>0?(uint64_t)std::min<int64_t>(768*8,x.group_cap):768*8;
++        const auto sx=stock(ag_v2::max_s,group,true);  // cover largest prospective routing footprint
++        if(!sx.arena){result="invalid group/routing requirement";return Reservation::decline;}
++        bool any=lm.idsw_host||lm.tab_host, all=lm.idsw_host&&lm.tab_host;
++        for(int i=0;i<2;++i)for(cudaEvent_t e:{lm.ev_in[i],lm.ev_done[i],lm.ev_out[i]}){any|=e!=nullptr;all&=e!=nullptr;}
++        if(any){
++          if(!all||lm.idsw_host_n<sx.ids_words||lm.tab_host_n<sx.table_words){
++            result="old unqualified resources remain owned and untouched";return Reservation::decline;
++          }
++          lm.v2_ready=lm.v2_epoch;result="retained routing/events qualified";return Reservation::ready;
++        }
++        int32_t *ids=nullptr,*table=nullptr;
++        cudaEvent_t tmp[2][3]{};
++        cudaError_t ec=cudaHostAlloc((void**)&ids,sx.ids_words*4,cudaHostAllocDefault);
++        if(ec==cudaSuccess)ec=cudaHostAlloc((void**)&table,sx.table_words*4,cudaHostAllocDefault);
++        for(int i=0;i<2&&ec==cudaSuccess;++i)for(int j=0;j<3&&ec==cudaSuccess;++j)
++          ec=cudaEventCreateWithFlags(&tmp[i][j],cudaEventDisableTiming);
++        if(ec!=cudaSuccess){
++          bool clean=true;
++          for(auto& row:tmp)for(cudaEvent_t e:row)if(e)clean=(cudaEventDestroy(e)==cudaSuccess)&&clean;
++          if(table)clean=(cudaFreeHost(table)==cudaSuccess)&&clean;
++          if(ids)clean=(cudaFreeHost(ids)==cudaSuccess)&&clean;
++          result="startup route reservation: "+std::string(cudaGetErrorString(ec));
++          if(ec==cudaErrorMemoryAllocation&&clean){(void)cudaGetLastError();return Reservation::decline;}
++          return Reservation::fatal;
++        }
++        lm.idsw_host=ids;lm.idsw_host_n=sx.ids_words;lm.tab_host=table;lm.tab_host_n=sx.table_words;
++        for(int i=0;i<2;++i){lm.ev_in[i]=tmp[i][0];lm.ev_done[i]=tmp[i][1];lm.ev_out[i]=tmp[i][2];}
++        lm.v2_ready=lm.v2_epoch;
++        result="owned pinned routing and six events; bytes="+std::to_string(4*(sx.ids_words+sx.table_words))+
++               "; side="+std::to_string(lm.v2_side_active);
++        return Reservation::ready;
++      }};
++    }
+     return true;
+ }
+ 
+@@ -3133,6 +3226,7 @@
+ 
+ bool Prefill::relayout(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::string& err, int64_t tail) {
+     Impl& m = *impl_;
++    m.lm.v2_ready=0; // no hidden cross-layout reuse
+     m.tail_req = tail;   // read by carve (a failure leaves the layout unusable as before; the caller ends the request)
+     if (m.borrow_spill) {
+         err = "prefill: a hybrid borrowed/owned layout cannot be changed between requests";
+@@ -8992,6 +9086,8 @@
+     m.lm.xa = nullptr;
+     m.lm.ids = m.lm.tab = nullptr;
+     m.lm.S = 0;
++    m.lm.v2_mode=ag_v2::Mode::legacy;
++    m.lm.v2_bank={};
+ }
+ 
+ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
+@@ -9083,8 +9179,43 @@
+                (r_dev ? 0 : (uint64_t) m.T * D * 4 + 256) + (fz ? (uint64_t) fused::act_bytes(s, N) + 256 : 0);
+     };
+     size_t free_b = 0, total_b = 0;
+-    cudaMemGetInfo(&free_b, &total_b);
++    const cudaError_t v2_free_rc=cudaMemGetInfo(&free_b,&total_b);
+     const int64_t room = (int64_t) free_b - lm_margin_bytes(lm_by_default_);
++    ag_v2::Plan v2_plan{};
++    auto* v2_ticket=ag_v2::active;
++    if(v2_ticket&&v2_ticket->owner==this&&!v2_ticket->committed) {
++      const auto& lb=m.lm;
++      ag_v2::Live i{};
++      i.want_shape=ag_v2::shape_on();i.want_w16=ag_v2::w16_on();
++      i.trusted_solo_cold=n==v2_ticket->body&&!split&&cap==0&&
++        ag_v2::valid_span(v2_ticket->native,v2_ticket->pos,n);
++      i.true_geometry=m.T==768&&g.n_layers==40&&N==2048&&K==8&&lm_r_env()==1&&
++         (lm_tokens_env()==0||lm_tokens_env()>=(int64_t)ag_v2::min_s);
++      i.even_off=!lm_even_env();i.sensor_watchdog_live=v2_ticket->guarded;
++      i.reserve_owner_match=ag_v2::startup.owner==this&&lb.v2_ready!=0;
++      i.ready_events=lb.ev_in[0]&&lb.ev_in[1]&&lb.ev_done[0]&&lb.ev_done[1]&&lb.ev_out[0]&&lb.ev_out[1];
++      i.taps_preowned=tap_dev_&&tap_cap_==2048&&tap_block_&&tap_layers_.size()==5&&on_taps;
++      cudaStreamCaptureStatus live_capture{};
++      int live_device=-1;
++      const bool live_stream=m.cs&&m.gemm.stream()==m.cs&&cudaGetDevice(&live_device)==cudaSuccess&&live_device==m.device&&
++           cudaStreamIsCapturing(m.cs,&live_capture)==cudaSuccess&&live_capture==cudaStreamCaptureStatusNone;
++      i.safe_paths=live_stream&&lb.v2_side_known&&ag_v2::zero_or_unset("STRATA_PF_MXFP8")&&ag_v2::zero_or_unset("STRATA_PF_W16_CACHE_MIB");
++      i.weights_verified=lb.v2_types_ready;i.free_read=v2_free_rc==cudaSuccess;
++      i.actual_body=n;i.actual_native=v2_ticket->native;i.actual_pos=v2_ticket->pos;i.current_s=lb.S;i.group=G;i.free_bytes=free_b;i.requested_s=lm_tokens_env()>0?(uint64_t)S:(uint64_t)((n+767)/768)*768;
++      i.free_margin=lm_margin_bytes(lm_by_default_);i.ids_words=lb.idsw_host_n;i.table_words=lb.tab_host_n;i.fused=fz;
++      i.generation=lb.v2_epoch;i.reserve_generation=lb.v2_ready;
++      v2_plan=ag_v2::decide(i);
++      std::fprintf(stderr,"AG_V2 plan mode=%d reason=%d pos=%lld body=%lld before=%zu actual_s=%llu candidate=%llu w16_bytes=%llu pinned=%llu/%llu side=%d\n",
++         int(v2_plan.mode),int(v2_plan.reason),(long long)v2_ticket->pos,(long long)n,free_b,(unsigned long long)v2_plan.actual_s,(unsigned long long)v2_plan.bytes,(unsigned long long)(v2_plan.w16_offset?ag_v2::pair_bytes:0),
++         (unsigned long long)i.ids_words,(unsigned long long)i.table_words,int(lb.v2_side_active));
++      if(v2_plan.mode!=ag_v2::Mode::legacy){
++        S=(int64_t)v2_plan.actual_s;
++        if(ag_v2::stock((uint64_t)S,(uint64_t)G,fz).arena!=dev_bytes(S,true)){
++          why="AG_V2 source arena formula differs";v2_ticket->committed=true;return 0;
++        }
++        v2_ticket->committed=true; // any later failure ends this isolated request (no reread/fallback)
++      }
++    }
+     m.lm.free_mib = (int64_t) (free_b >> 20);
+     auto fit = [&](bool r_dev) {   // the largest super-chunk (a multiple of the chunk) that fits `room`
+         int64_t s = S;
+@@ -9116,6 +9247,9 @@
+         return 0;
+     }
+     Impl::LmBufs& lb = m.lm;
++    if(v2_plan.mode!=ag_v2::Mode::legacy&&(s_use!=S||!r_dev)){
++       why="AG_V2 exact fitted shape/RVRAM changed";return 0;
++    }
+     // pinned host: the routing's copy, the tables, and (host mode) the residual rows
+     const size_t idsw = (size_t) (2 * s_use * K), tab = (size_t) lm_table_ints(s_use * K, G);
+     auto host_grow = [](int32_t*& p, size_t& have, size_t want_n) -> bool {
+@@ -9135,7 +9269,7 @@
+         if (!host_grow(rh, lb.R_host_n, (size_t) s_use * D)) { why = "no pinned RAM for the residual rows"; lb.R_host = nullptr; return 0; }
+         lb.R_host = (float*) rh;
+     }
+-    const uint64_t bytes = dev_bytes(s_use, r_dev);
++    const uint64_t bytes = v2_plan.mode==ag_v2::Mode::legacy?dev_bytes(s_use,r_dev):v2_plan.bytes;
+     void* d = nullptr;
+     if (cudaMalloc(&d, bytes) != cudaSuccess) {
+         cudaGetLastError();
+@@ -9167,6 +9301,16 @@
+             }
+     lb.r_dev = r_dev;
+     lb.S = s_use;
++    lb.v2_mode=v2_plan.mode;
++    if(v2_plan.w16_offset) {
++      if((uint64_t)(q-(uint8_t*)d)>v2_plan.w16_offset){
++        why="AG_V2 old suballocator intersects W16 slab";lm_release();return 0;
++      }
++      if(v2_plan.w16_offset+ag_v2::pair_bytes!=bytes || v2_plan.w16_offset%256){
++           why="AG_V2 exact 64MiB allocation shape";lm_release();return 0;
++      }
++      lb.v2_bank={reinterpret_cast<uint16_t*>((uint8_t*)d+v2_plan.w16_offset),m.cs,lb.v2_epoch,m.device};
++    }
+     return s_use;
+ }
+ 
+@@ -9885,6 +10029,13 @@
+         return false;
+     }
+ #endif
++    auto ag_v2_project=[&](ag_v2::Role role, const core::WeightRef* w, const uint16_t* x, float* y,
++                           int64_t T, int64_t l, uint64_t super,const std::string& name)->bool {
++      if(!lb.v2_bank.data || !w || !ag_v2::bin_fits(role,w->native_type,(int)w->ne1,(int)w->ne0,(int)T))
++          return native_proj(m.gemm,w,x,y,T,name,err);
++      return lb.v2_bank.project(m.gemm,{w->native_data,lb.v2_epoch,super,(int)l,w->native_type,(int)w->ne1,(int)w->ne0,role},
++                                x,y,(int)T,err);
++    };
+     for (size_t sci = 0; sci < supers.size(); ++sci) {
+         const std::vector<LmSub>& subs = supers[sci];
+         int64_t Sn = 0;
+@@ -10171,8 +10322,8 @@
+                         ssp->flush_gdn_deferred_layer(gdn_index, cs);
+                         float* state = ssp->gdn_state + (size_t) (gdn_index - ssp->gdn_ord0) * gdn_floats;
+                         float* conv = state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
+-                        if (!native_proj(m.gemm, wqkv, m.mixed_h, m.qkv, T, v.name("attn_qkv.weight"), err)) return false;
+-                        if (!native_proj(m.gemm, wg, m.mixed_h, m.z, T, v.name("attn_gate.weight"), err)) return false;
++                        if (!ag_v2_project(ag_v2::Role::gdn_qkv,wqkv,m.mixed_h,m.qkv,T,l,sci,v.name("attn_qkv.weight"))) return false;
++                        if (!ag_v2_project(ag_v2::Role::gdn_gate,wg,m.mixed_h,m.z,T,l,sci,v.name("attn_gate.weight"))) return false;
+                         if (!bf16_proj(m.gemm, wa, m.mixed_bf, m.ab, T, v.name("ssm_alpha.weight"), err, 2 * HV, m.mixed_bf_lo)) return false;
+                         if (!bf16_proj(m.gemm, wb, m.mixed_bf, m.ab + HV, T, v.name("ssm_beta.weight"), err, 2 * HV, m.mixed_bf_lo)) return false;
+                         pt.mark(kPfGdnConv, cs);
+@@ -10187,7 +10338,7 @@
+                         if (!fused_gdn)
+                             gdn_recurrence(state, m.hbuf, m.gate, m.beta, m.z, (const float*) wnm->data, EPS, m.y, m.y_h, T, cs);
+                         pt.mark(kPfGdnOut, cs);
+-                        if (!native_proj(m.gemm, wo, m.y_h, m.bo, T, v.name("ssm_out.weight"), err)) return false;
++                        if (!ag_v2_project(ag_v2::Role::gdn_out,wo,m.y_h,m.bo,T,l,sci,v.name("ssm_out.weight"))) return false;
+                         ++gdn_index;
+                     } else if (half == 0) {
+                         // ======================= QSA (run_impl's, without its debug dumps) =======================
+@@ -10203,7 +10354,7 @@
+                         pt.mark(kPfQsa, cs);
+                         if (!native_proj(m.gemm, wk, m.mixed_h, m.Kc, T, v.name("attn_k.weight"), err)) return false;
+                         if (!native_proj(m.gemm, wv, m.mixed_h, m.Vc, T, v.name("attn_v.weight"), err)) return false;
+-                        if (!native_proj(m.gemm, wq, m.mixed_h, m.Qf, T, v.name("attn_q.weight"), err)) return false;
++                        if (!ag_v2_project(ag_v2::Role::qsa_q,wq,m.mixed_h,m.Qf,T,l,sci,v.name("attn_q.weight"))) return false;
+                         if (!bf16_proj(m.gemm, wik, m.mixed_bf, m.idx_raw, T, v.name("indexer.k_proj.weight"), err, 0, m.mixed_bf_lo)) return false;
+                         if (!bf16_proj(m.gemm, wiq, m.mixed_bf, m.q_idx, T, v.name("indexer.q_proj.weight"), err, 0, m.mixed_bf_lo)) return false;
+                         if (qsa_fuse_nr()) {
+@@ -10309,7 +10460,12 @@
+                         const bool gated = !old_attn && !st.kv_rot && !st.kv_hybrid && qsa_fuse_gate() &&
+                                            strata::kernels::qsa_prompt_attn_batch_gated(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s,
+                                                                                         m.Qf, m.attn_h, ZV, T, cs);
+-                        if (!gated && (old_attn || !strata::kernels::qsa_prompt_attn_batch(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s,
++                        bool ag_w45_compact = false;
++#if defined(STRATA_AG_W45_MODE3) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
++                        if (!gated && !old_attn && st.kv_hybrid && !st.kv_rot)
++                            ag_w45_compact = strata::kernels::ag_w45_mode3_prompt_lm(m.q,pools,m.sel_ids,m.steps_dev,m.cap,s,m.attn,T,cs);
++#endif
++                        if (!ag_w45_compact && !gated && (old_attn || !strata::kernels::qsa_prompt_attn_batch(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s,
+                                                                                             m.attn, T, cs)))
+                             for (int64_t q0 = 0; q0 < T; q0 += m.attn_batch) {
+                                 const int64_t nb = std::min(m.attn_batch, T - q0);
+@@ -10320,7 +10476,7 @@
+                         if (st.kv_rot || st.kv_hybrid) strata::kernels::fwht256_inplace_cuda(m.attn, T * kNHead, cs);
+                         pt.mark(kPfQsa, cs);
+                         if (!gated) gate_attn(m.attn, m.Qf, m.attn_h, T, cs);
+-                        if (!native_proj(m.gemm, wo, m.attn_h, m.bo, T, v.name("attn_output.weight"), err)) return false;
++                        if (!ag_v2_project(ag_v2::Role::qsa_out,wo,m.attn_h,m.bo,T,l,sci,v.name("attn_output.weight"))) return false;
+                         ++qsa_index;
+                     } else {
+                         // ======================= the FFN half: router + shared expert now, the experts later =========
+@@ -10642,6 +10798,10 @@
+ }
+ 
+ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err) {
++    const auto* t=ag_v2::active;
++    const bool exact_ticket=t&&t->owner==this&&t->ids==tokens&&t->body==n&&t->pos==pos0&&impl_&&!impl_->lm.dev&&impl_->lm.S==0;
++    ag_v2::Scope hide_mismatch(nullptr,nullptr,0,0,0,false,false);
++    if(exact_ticket)ag_v2::active=hide_mismatch.old;
+ #if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
+     (void) strata::kernels::qsa_two_pass_on();   // HIP: a set STRATA_SELECT_TWO_PASS says once it is not used
+ #endif
+@@ -10693,7 +10853,12 @@
+         // from prompt to prompt): every 16th says so, so a log read later shows the walk stayed off for every long prompt,
+         // not only the first; a short prompt is not counted, and a prompt the walk reads starts the count over
+         static int64_t off_in_row = 0;
+-        if (lm_prepare_chain(n, why) > 0) {
++        const int64_t ag_v2_s=lm_prepare_chain(n,why);
++        if(ag_v2_s<=0&&ag_v2::active&&ag_v2::active->committed) {
++           err="AG_V2 committed candidate could not acquire exact LM state: "+why;
++           return false;
++        }
++        if (ag_v2_s > 0) {
+             off_in_row = 0;
+ #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+             // STRATA_SELECT_TWO_PASS is in run_impl's selection only, not in this walk: say so once
+@@ -10705,6 +10870,14 @@
+             if (!drain_pipeline(drain_err) && ok) {
+                 ok = false;
+                 err = drain_err;
++            }
++            if(impl_->lm.v2_mode!=ag_v2::Mode::legacy) {
++               auto& lb=impl_->lm;
++               if(cudaStreamSynchronize(impl_->cs)!=cudaSuccess||cudaStreamSynchronize(impl_->copy)!=cudaSuccess){
++                  err="AG_V2 arena failed to drain before decode";ok=false;
++               }
++               std::fprintf(stderr,"AG_V2 completed=%d S=%lld RVRAM=%d bank_fills=%llu bank_hits=%llu\n",int(ok),
++                       (long long)ag_v2_s,int(lb.r_dev),(unsigned long long)lb.v2_bank.fills,(unsigned long long)lb.v2_bank.hits);
+             }
+             for (Prefill* p = this; p != nullptr; p = p->next_) p->lm_mid_ = false;
+             lm_release_chain();
+--- a/engine/src/program/generate.cpp
++++ b/engine/src/program/generate.cpp
+@@ -1,3 +1,4 @@
++#include "w16-serve.hpp"
+ #include "strata/core/logit_bias.hpp"
+ #include "strata/core/tap_plan.hpp"
+ // src/program/generate.cpp - P2.S6: `strata generate`.
+@@ -17391,6 +17392,20 @@
+             }
+         }
+         g_gpu_pause_idle.idle(gpu_pause_now());   // AMD on Linux: the gap before the first request starts here (the start-up's own pauses are not a "between")
++        bool ag_v2_guarded=false;
++#if defined(_WIN32) && !defined(STRATA_USE_HIP)
++        if (strata::prefill::ag_v2::reserve_on()&&strata::prefill::ag_v2::one("STRATA_AG_V2_GUARDED_RUN")&&
++            o.no_prefill_borrow&&n_stages==1&&!multi_gpu&&!peer.valid()&&o.batch==0) {
++            BOOL in_bound_job=FALSE;
++            if(IsProcessInJob(GetCurrentProcess(),nullptr,&in_bound_job)&&in_bound_job) {
++               std::string why;
++               const auto st=strata::prefill::ag_v2::before_ready(&sp,why);
++               std::fprintf(stderr,"AG_V2 startup=%d %s\n",int(st),why.c_str());
++               if(st==strata::prefill::ag_v2::Reservation::fatal)return 1;
++               ag_v2_guarded=st==strata::prefill::ag_v2::Reservation::ready;
++            }
++        }
++#endif
+         std::printf("READY %lld stop hold holdb\n", (long long) o.max_context);   // "stop": this engine honours STOP; "hold": GEN hold=N:ID; "holdb": the --batch slots end at the hold too (BDONE hold)
+         std::fflush(stdout);
+         std::string line;
+@@ -22282,7 +22297,7 @@
+                     std::fprintf(stderr, "strata batch: CPU share for this read: %s (%d slot(s) decoding)\n", busy > 0 ? "off" : "on", busy);
+                 }
+             };
+-            auto read_part = [&](int64_t a0, int64_t b0, std::string& e) -> bool {
++            auto read_part = [&](int64_t a0, int64_t b0, std::string& e,bool ag_v2_cut) -> bool {
+                 // --prefill-pipe on a layer split: the segment's chunk is planned ONCE, on its whole length (or taken
+                 // from the read it goes on from: resume_plan), and every run of it reads in that chunk (force_chunk) -
+                 // the same chunks whether it is read in one run, in pieces beside decoding slots, or goes on after a
+@@ -22886,7 +22901,17 @@
+                     }
+                 }
+                 int64_t piece = piece_now();
+-                if (piece <= 0) return run(a0, b0);
++                if (piece <= 0) {
++                    const bool trust=ag_v2_cut&&ag_v2_guarded&&!peer.valid()&&!multi_gpu&&n_stages==1&&o.batch==0&&
++                       !batch_on()&&!pipe&&o.no_prefill_borrow&&!planned&&co_set.empty()&&req_imgs.empty()&&!conc_read&&
++                       !resumed_from0&&reread_to<=0&&resume>=0&&resume<=a0&&read_from>=0&&read_from<=a0&&pp_from>=0&&pp_from<=a0&&
++                       a0>=0&&b0>a0&&!stop_req.load();
++                    strata::prefill::ag_v2::Scope v2(&sp,trust?ids.data()+a0:nullptr,b0-a0,n,a0,trust,ag_v2_guarded);
++                    if(ag_v2_cut&&!trust&&strata::prefill::ag_v2::requested())
++                       std::fprintf(stderr,"AG_V2 stock_fallback=ineligible_owner native=%lld pos=%lld body=%lld w16_alloc=0\n",
++                           (long long)n,(long long)a0,(long long)(b0-a0));
++                    return run(a0,b0);
++                }
+                 for (int64_t q = a0; q < b0;) {
+                     const int64_t r = std::min(b0, q + piece);
+                     const auto tq = Clock::now();
+@@ -23113,7 +23138,11 @@
+                 const int64_t read_to = merge_at >= 0 ? merge_at : to;   // (merge_at > at: the part's windows before it)
+                 const auto tsp = Clock::now();
+                 pp_exact = false;   // a batched or pipelined part is in flight: a cancel may leave the state past pp_reached
+-                const bool sp_ok = read_to <= at || (win ? read_windows(at, read_to, err) : read_part(at, to, err));
++                const bool ag_v2_cut=ag_v2_guarded&&strata::prefill::ag_v2::direct_span(n,at,to,win,merge_at,root_at,message_at,pin_at,turn_at);
++                if(strata::prefill::ag_v2::requested()&&n>=32000&&at==read_from&&!ag_v2_cut)
++                    std::fprintf(stderr,"AG_V2 stock_fallback=ineligible_span native=%lld pos=%lld body=%lld w16_alloc=0\n",
++                       (long long)n,(long long)at,(long long)(to-at));
++                const bool sp_ok = read_to <= at || (win ? read_windows(at, read_to, err) : read_part(at, to, err, ag_v2_cut));
+                 if (sp_ok) pp_exact = true;
+                 if (trace) {
+                     const double ms = std::chrono::duration<double, std::milli>(Clock::now() - tsp).count();

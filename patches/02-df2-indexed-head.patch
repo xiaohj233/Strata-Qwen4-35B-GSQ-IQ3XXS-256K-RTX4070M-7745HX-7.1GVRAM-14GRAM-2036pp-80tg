@@ -1,0 +1,306 @@
+--- a/engine/src/core/dflash2.cpp
++++ b/engine/src/core/dflash2.cpp
+@@ -23,8 +23,14 @@
+ #include <exception>
+ #include <atomic>
+ #include <initializer_list>
++#include <algorithm>
+ #include <stdexcept>
+ 
++#if !defined(STRATA_USE_HIP) && !defined(STRATA_DF2_NO_BIND)
++namespace strata::kernels {
++void df2_head_q6k_indexed(const void*, const void*, const void*, float*, int, int, int, const int32_t*, void*);
++}
++#endif
+ namespace strata::core {
+ namespace {
+ 
+@@ -437,6 +443,9 @@
+     return cudaDeviceSynchronize() == cudaSuccess;
+ }
+ 
++#if !defined(STRATA_USE_HIP) && !defined(STRATA_DF2_NO_BIND)
++namespace { constexpr int kDf2IndexedQ6K = -15; }
++#endif
+ bool Dflash2Drafter::bind_raw(EmbedFn embed, const void* head_w, int head_type, int64_t head_rows, const std::vector<int32_t>& vocab, std::string& err) {
+     const OnDevice on_device(device_);
+     embed_ = std::move(embed);
+@@ -450,6 +459,14 @@
+         } else {
+             if (cudaMalloc((void**) &dvocab_, vocab.size() * 4) != cudaSuccess) { err = "dflash2: draft vocabulary"; return false; }
+             vram_ += vocab.size() * 4;
++#if !defined(STRATA_USE_HIP) && !defined(STRATA_DF2_NO_BIND)
++            if (head_type == kDf2IndexedQ6K) {
++                const cudaError_t copy = cudaMemcpy(dvocab_, vocab.data(), vocab.size()*4, cudaMemcpyHostToDevice);
++                if (copy != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess) {
++                    err="dflash2: indexed vocabulary copy/visibility failed";return false;
++                }
++            } else
++#endif
+             cudaMemcpy(dvocab_, vocab.data(), vocab.size() * 4, cudaMemcpyHostToDevice);
+         }
+     }
+@@ -460,6 +477,79 @@
+     return true;
+ }
+ 
++#if !defined(STRATA_USE_HIP) && !defined(STRATA_DF2_NO_BIND)
++namespace {
++// Off by default. Compare actual Q6_K head rows, including deterministic equal-logit ties.
++// The copied and indexed arms use identical quantized activations and compact output ordering.
++bool indexed_head_oracle(const void* w, int ni, int64_t row_bytes, const std::vector<int32_t>& vocab,
++                         uint8_t* xq, uint8_t* il, cudaStream_t cs, std::string& err) {
++    using namespace strata::kernels;
++    if (ni != 2048 || vocab.size() != 75785 || row_bytes != 1680 || cs == nullptr ||
++        !std::is_sorted(vocab.begin(),vocab.end()) ||
++        std::adjacent_find(vocab.begin(),vocab.end()) != vocab.end()) {
++        err = "indexed oracle requires the exact full unique 75,785-row Q6_K r91 vocabulary and explicit stream";
++        return false;
++    }
++    const int nr = (int)vocab.size();
++    constexpr int ncmax = 7;
++    struct Mem {
++        void* p = nullptr;
++        ~Mem() { if (p) cudaFree(p); }
++        bool alloc(size_t n) { return cudaMalloc(&p,n) == cudaSuccess; }
++    } rows, ids, x, ys, yi, scratch, vals, toks;
++    auto check = [&](cudaError_t e){ if(e == cudaSuccess) return true;
++        err = std::string("dflash2 indexed oracle CUDA: ") + cudaGetErrorString(e); return false; };
++    if (!rows.alloc((size_t)nr*row_bytes) || !ids.alloc((size_t)nr*4) ||
++        !x.alloc((size_t)ni*ncmax*4) || !ys.alloc((size_t)nr*ncmax*4) ||
++        !yi.alloc((size_t)nr*ncmax*4) || !scratch.alloc((size_t)ncmax*kDf2TopBlocks*16*2*4) ||
++        !vals.alloc(ncmax*16*4) || !toks.alloc(ncmax*16*4)) {
++        err = "dflash2 indexed oracle allocation failed"; return false;
++    }
++    std::vector<int32_t> selected(nr);
++    for(int i=0;i<nr;++i) selected[i]=vocab[(size_t)i*(vocab.size()-1)/(size_t)std::max(1,nr-1)];
++    if (!check(cudaMemcpy(ids.p,selected.data(),selected.size()*4,cudaMemcpyHostToDevice))) return false;
++    if (!check(cudaDeviceSynchronize())) return false; // pageable H2D before nonblocking CUDA stream
++    gather_rows((const uint8_t*)w,row_bytes,(const int32_t*)ids.p,nr,(uint8_t*)rows.p,cs);
++    std::vector<float> host_x((size_t)ni*ncmax), a((size_t)nr*ncmax), b(a.size());
++    float av[16*ncmax], bv[16*ncmax]; int32_t ai[16*ncmax], bi[16*ncmax];
++    for (int scenario=0;scenario<2;++scenario) {
++        for(size_t i=0;i<host_x.size();++i)
++            host_x[i]=scenario ? ((int)((i*7919+17)%1009)-504)/256.0f : 0.0f;
++        if (!check(cudaMemcpy(x.p,host_x.data(),host_x.size()*4,cudaMemcpyHostToDevice))) return false;
++        if (!check(cudaDeviceSynchronize())) return false;
++        for (int nc=1;nc<=ncmax;++nc) {
++            const size_t nout=(size_t)nc*nr*4;
++            if (!check(cudaMemsetAsync(ys.p,0xA5,nout,cs)) || !check(cudaMemsetAsync(yi.p,0x5A,nout,cs))) return false;
++            native_quantize_q8_1((const float*)x.p,xq,ni,nc,cs);
++            if (nc > 1) native_q8_1_interleave(xq,il,ni,nc,cs);
++            if (native_mmvq_il_supported(14,nc,nr))
++                native_mmvq_il(14,rows.p,xq,il,(float*)ys.p,ni,nr,nc,cs);
++            else
++                native_mmvq(14,rows.p,xq,(float*)ys.p,ni,nr,nc,cs);
++            df2_head_q6k_indexed(w,xq,il,(float*)yi.p,ni,nr,nc,(const int32_t*)ids.p,cs);
++            if (!check(cudaStreamSynchronize(cs)) || !check(cudaMemcpy(a.data(),ys.p,nout,cudaMemcpyDeviceToHost)) ||
++                !check(cudaMemcpy(b.data(),yi.p,nout,cudaMemcpyDeviceToHost))) return false;
++            const bool logits_equal=std::memcmp(a.data(),b.data(),nout)==0;
++            const size_t top_bytes=(size_t)nc*16*4;
++            auto top=[&](const void* y, float* hv, int32_t* ht){
++                df2_topk((const float*)y,nr,(const int32_t*)ids.p,nc,(uint32_t*)scratch.p,(float*)vals.p,(int32_t*)toks.p,cs);
++                return check(cudaStreamSynchronize(cs)) && check(cudaMemcpy(hv,vals.p,top_bytes,cudaMemcpyDeviceToHost)) &&
++                       check(cudaMemcpy(ht,toks.p,top_bytes,cudaMemcpyDeviceToHost));
++            };
++            if (!top(ys.p,av,ai) || !top(yi.p,bv,bi)) return false;
++            if (!logits_equal || std::memcmp(av,bv,top_bytes) || std::memcmp(ai,bi,top_bytes)) {
++                err="dflash2 indexed oracle mismatch (logits/TopK/ties), columns "+std::to_string(nc)+
++                    ", fixture "+std::to_string(scenario);
++                return false;
++            }
++        }
++    }
++    std::fprintf(stderr,"strata dflash2: indexed Q6_K oracle passed: %d actual rows, 7 widths, 2 fixtures, bitwise raw FP32/TopK values/global token IDs\n",nr);
++    std::fflush(stderr);
++    return true;
++}
++}
++#endif
+ #ifndef STRATA_DF2_NO_BIND   // the split engine (src/split) binds through bind_raw only: bind() copies head rows between cards with the peer API
+ bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, const std::string& vocab_file, std::string& err, int head_device) {
+     const OnDevice on_device(device_);
+@@ -504,6 +594,40 @@
+         err = "dflash2: token outside the target vocabulary in the draft subset";
+         return false;
+     }
++#if !defined(STRATA_USE_HIP)
++    const char* head_mode = std::getenv("STRATA_DF2_HEAD");
++    const char* head_il = std::getenv("STRATA_DF2_HEAD_IL");
++    const bool indexed = head_mode && std::strcmp(head_mode, "indexed") == 0;
++    if (indexed) {
++        if (vocab.size()!=75785 || N_!=2048 || head_rows!=248320 || row_bytes!=1680 ||
++            head->weight_bytes()!=417177600 || head->type()!=14 || head->is_split() || hw==nullptr ||
++            bound_ || dhead_ || dhead_shared_ || blob_shared_ || dvocab_ || logits_ ||
++            (head_device>=0 && head_device!=device_) || (head_il && head_il[0]=='0') ||
++            vocab.front()!=1 || vocab.back()!=248043 || !std::is_sorted(vocab.begin(),vocab.end()) ||
++            std::adjacent_find(vocab.begin(),vocab.end())!=vocab.end()) {
++            err="dflash2: indexed head needs fresh bind, exact 75785-row R91 on local contiguous Q6_K [2048 x 248320], IL enabled";
++            return false;
++        }
++        cudaPointerAttributes attr{};
++        if (cudaPointerGetAttributes(&attr,hw)!=cudaSuccess || attr.type!=cudaMemoryTypeDevice || attr.device!=device_) {
++            err="dflash2: indexed head storage is not a verified same-device allocation";
++            return false;
++        }
++        if (const char* oracle = std::getenv("STRATA_DF2_INDEXED_ORACLE"); oracle &&
++            std::strcmp(oracle,"full") == 0) {
++            try {
++                if (!indexed_head_oracle(hw,N_,row_bytes,vocab,xq_,xil_,cs_,err)) return false;
++            } catch (const std::exception& ex) {
++                err = std::string("dflash2 indexed oracle exception: ")+ex.what();
++                return false;
++            }
++        }
++        // No copied head, no persistent or temporary gathered matrix. bind_raw owns the token map.
++        if (!bind_raw(embed, hw, kDf2IndexedQ6K, head_rows, vocab, err)) return false;
++        std::fprintf(stderr, "strata dflash2: indexed Q6_K head, %lld rows, %zu index bytes, no gathered rows\n",
++                     (long long)n_dvocab_, vocab.size() * sizeof(int32_t));
++    } else
++#endif
+     if (!vocab.empty() && shared_.rows != nullptr && !std::getenv("STRATA_DF2_SHARE_HEAD_OFF") && shared_.type == head->type() &&
+         shared_.n == (int64_t) vocab.size() && shared_.vocab_host != nullptr && *shared_.vocab_host == vocab && shared_.vocab_dev != nullptr) {
+         // DF-05: the MTP drafter gathered these very rows (same vocabulary ids in the same order, the main head's own layout and type): use them
+@@ -568,7 +692,16 @@
+         hw = dhead_;
+         head_rows = (int64_t) vocab.size();
+     }
++#if !defined(STRATA_USE_HIP)
++    if (!indexed)
++#endif
+     if (!bind_raw(embed, hw, head->type(), head_rows, vocab, err)) return false;
++#if !defined(STRATA_USE_HIP)
++    if (indexed) {
++        std::fprintf(stderr,"strata dflash2: indexed resident target borrowed; %zu B vocabulary index, %llu B compact FP32 logits, %.0f MiB drafter VRAM\n",
++                     vocab.size()*sizeof(int32_t), (unsigned long long)kDrafts*(unsigned long long)n_dvocab_*sizeof(float), (double)vram_/1048576.0);
++    } else
++#endif
+     std::fprintf(stderr, "strata dflash2: %lld-token draft head (%.1f MiB%s), drafter %.0f MiB of VRAM (%s weights)\n", (long long) n_dvocab_,
+                  (double) (n_dvocab_ * row_bytes) / 1048576.0, dhead_shared_ ? ", the MTP drafter's copy, no second one" : "", (double) vram_ / 1048576.0, q4_ ? "Q4_0" : "Q8_0");
+     // the pack's selector codebooks as Q4_0 rows (tools/dflash2_pack.py --q4_0-selector; strata_control/drafting.py reads this text from the program to know it can use that pack)
+@@ -709,6 +842,12 @@
+         if (!skip_part("head")) {
+             // the verify window's head kernel (interleaved activations, rows a warp by the card's table): bitwise native_mmvq's output, so the drafts are the same
+             static const bool il_on = [] { const char* e = std::getenv("STRATA_DF2_HEAD_IL"); return !(e && e[0] == '0'); }();
++#if !defined(STRATA_USE_HIP) && !defined(STRATA_DF2_NO_BIND)
++            if (head_type_ == kDf2IndexedQ6K) {
++                if (ndraft_ > 1) native_q8_1_interleave(xq_, xil_, N_, ndraft_, cs);
++                df2_head_q6k_indexed(head_w_, xq_, xil_, logits_, N_, (int)n_dvocab_, ndraft_, dvocab_, cs);
++            } else
++#endif
+             if (il_on && native_mmvq_il_supported(head_type_, ndraft_, (int) n_dvocab_)) {
+                 native_q8_1_interleave(xq_, xil_, N_, ndraft_, cs);
+                 native_mmvq_il(head_type_, head_w_, xq_, xil_, logits_, N_, (int) n_dvocab_, ndraft_, cs);
+--- a/engine/src/kernels/cuda/native_mmvq.cu
++++ b/engine/src/kernels/cuda/native_mmvq.cu
+@@ -2382,6 +2382,60 @@
+                     for (int i = 0; i < R; ++i) {
+                         const int row = min(row0 + i, n_out - 1);   // a partial last group recomputes its last row
+                         const typename F::W wv = F::load(w + std::size_t(row) * bpr + kbx, kqs);
++                        float o[NC];
++                        I::template apply<NC>(wv, x, kbx * F::KBY, kqs, o);
++#pragma unroll
++                        for (int c = 0; c < NC; ++c) acc[v][i][c] += o[c];
++                    }
++                }
++            }
++        }
++#pragma unroll
++        for (int i = 0; i < R; ++i)
++#pragma unroll
++            for (int c = 0; c < NC; ++c) {
++                float s = acc[0][i][c];
++                s += acc[1][i][c];
++                s += acc[2][i][c];
++                s += acc[3][i][c];
++                s = warp_sum(s);
++                if (c < NOUT && lane == 0 && row0 + i < n_out) y[std::size_t(c) * n_out + row0 + i] = s;
++            }
++    }
++}
++template <typename I, int NC, int R, int NOUT = NC>
++__launch_bounds__(4 * WARP)
++__global__ void df2_head_q6k_indexed_kernel(const typename I::F::Block* __restrict__ w, const int* __restrict__ xq,
++                                      const float* __restrict__ xd, float* __restrict__ y, int n_in, int n_out, const int32_t* __restrict__ ids) {
++    using F = typename I::F;
++    constexpr int SUB = WARP / F::T;   // weight blocks a chunk covers
++    const int lane = int(threadIdx.x) & (WARP - 1);
++    const auto x = q8_1_cols<NC, I::PM>(xq, xd, n_in / Q8K);
++    const int bpr = n_in / F::DIV;
++    const int kqs = F::kqs(lane);
++    const int nm = (bpr + SUB - 1) / SUB;
++    // A grid-stride loop over the row groups, though the grid gives each warp one: without it ptxas gives several
++    // instances fewer registers (the fork measured Q6_K's at 3 columns 10-50% slower).
++    for (int grp = int(blockIdx.x) * 4 + (int(threadIdx.x) >> 5); grp * R < n_out; grp += int(gridDim.x) * 4) {
++        const int row0 = grp * R;
++        int physical[R];
++#pragma unroll
++        for (int i = 0; i < R; ++i) physical[i] = ids[min(row0 + i, n_out - 1)];
++        float acc[4][R][NC];
++#pragma unroll
++        for (int v = 0; v < 4; ++v)
++#pragma unroll
++            for (int i = 0; i < R; ++i)
++#pragma unroll
++                for (int c = 0; c < NC; ++c) acc[v][i][c] = 0.0f;
++        for (int m0 = 0; m0 < nm; m0 += 4) {
++#pragma unroll
++            for (int v = 0; v < 4; ++v) {
++                const int kbx = SUB * (m0 + v) + lane / F::T;
++                if (kbx < bpr) {
++#pragma unroll
++                    for (int i = 0; i < R; ++i) {
++                        const typename F::W wv = F::load(w + std::size_t(physical[i]) * bpr + kbx, kqs);
+                         float o[NC];
+                         I::template apply<NC>(wv, x, kbx * F::KBY, kqs, o);
+ #pragma unroll
+@@ -4355,6 +4409,49 @@
+     launch_check();
+ }
+ 
++// DF2-only sparse head: logits and tie indices remain in compact vocabulary order.
++template<int R>
++void df2_head_q6k_indexed_cols(const void* weights, const void* xq1, const void* il, float* y, int ni, int nr,
++                               int nc, const int32_t* ids, cudaStream_t cs) {
++    using I = IlQ6K;
++    const auto* w = static_cast<const I::F::Block*>(weights);
++    const unsigned blocks = unsigned(((nr + R - 1) / R + 3) / 4);
++    if (nc == 1) {
++        df2_head_q6k_indexed_kernel<I, 1, R><<<blocks, 4 * WARP, 0, cs>>>(
++            w, static_cast<const int*>(xq1), nullptr, y, ni, nr, ids);
++        return;
++    }
++    const Q81IlParts p = q8_1_il_parts(il, ni, nc);
++    const int* x = I::PM ? p.pm : p.bm;
++#define DF2_INDEXED_CASE(N) case N: df2_head_q6k_indexed_kernel<I, N, R><<<blocks, 4 * WARP, 0, cs>>>(w, x, p.d, y, ni, nr, ids); break
++    switch (nc) {
++    DF2_INDEXED_CASE(2); DF2_INDEXED_CASE(3); DF2_INDEXED_CASE(4);
++    case 5: if constexpr (R <= 2) df2_head_q6k_indexed_kernel<I, 5, R><<<blocks,4 * WARP,0,cs>>>(w,x,p.d,y,ni,nr,ids); break;
++    case 6: if constexpr (R <= 2) df2_head_q6k_indexed_kernel<I, 6, R><<<blocks,4 * WARP,0,cs>>>(w,x,p.d,y,ni,nr,ids); break;
++    case 7: if constexpr (R <= 2) df2_head_q6k_indexed_kernel<I, 7, R><<<blocks,4 * WARP,0,cs>>>(w,x,p.d,y,ni,nr,ids); break;
++    case 8: if constexpr (R <= 2) df2_head_q6k_indexed_kernel<I, 8, R><<<blocks,4 * WARP,0,cs>>>(w,x,p.d,y,ni,nr,ids); break;
++    }
++#undef DF2_INDEXED_CASE
++}
++void df2_head_q6k_indexed(const void* w, const void* xq1, const void* il, float* y, int ni, int nr, int nc,
++                          const int32_t* ids, void* stream) {
++    validate_shape(ni, nc, QK);
++    validate_pointer(w); validate_pointer(xq1); validate_pointer(il); validate_pointer(y); validate_pointer(ids);
++    validate_stream(stream);
++    int r = g_tune_rows ? g_tune_rows : il_rows(14, nc, nr);
++    int pf_rows = 0;
++    (void) il_pf_for(14, nc, nr, &pf_rows);
++    if (pf_rows != 0) r = pf_rows;
++    if (nc > 4 && r == 4) r = 2;
++    const auto cs = static_cast<cudaStream_t>(stream);
++    switch (r) {
++    case 1: df2_head_q6k_indexed_cols<1>(w,xq1,il,y,ni,nr,nc,ids,cs); break;
++    case 4: df2_head_q6k_indexed_cols<4>(w,xq1,il,y,ni,nr,nc,ids,cs); break;
++    default: df2_head_q6k_indexed_cols<2>(w,xq1,il,y,ni,nr,nc,ids,cs); break;
++    }
++    launch_check();
++}
++
+ #else  // HIP: no interleaved path
+ std::size_t native_q8_1_il_bytes(int n_in, int ncols) { return native_q8_1_bytes(n_in, ncols) * 2; }
+ void native_quantize_q8_1_il(const float*, void*, void*, int, int, void*) {
